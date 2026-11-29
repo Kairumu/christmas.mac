@@ -34,6 +34,11 @@ final class OverlayManager {
     /// so we must not call it on every settings change.
     private var lastEnabledDisplayIDs: Set<CGDirectDisplayID> = []
 
+    /// Surfaces from the most recent WindowTracker poll, kept only for
+    /// StatusBarController's "진단 정보 복사" diagnostics menu item (see
+    /// surfaceDiagnosticsSummary() below) — not read anywhere else.
+    private var lastSurfaces: [Surface] = []
+
     init(settings: SettingsStore) {
         self.settings = settings
     }
@@ -195,10 +200,34 @@ final class OverlayManager {
     /// carrying another screen's displayID would otherwise render a
     /// floating, inaccurate accumulation ledge on every other screen.
     func updateSurfaces(_ surfaces: [Surface]) {
+        lastSurfaces = surfaces
         for window in windows {
             guard let displayID = window.displayID else { continue }
             window.scene.updateSurfaces(surfaces.filter { $0.displayID == displayID })
         }
+    }
+
+    /// Per-display window/dock/bottom surface counts from the latest
+    /// WindowTracker poll, formatted for the "진단 정보 복사" menu item — lets
+    /// a one-paste report distinguish "no windows ever reached us" (Screen
+    /// Recording restricted) from "windows reached us but something else
+    /// is wrong."
+    func surfaceDiagnosticsSummary() -> String {
+        var perDisplay: [CGDirectDisplayID: (windows: Int, dock: Bool, bottom: Bool)] = [:]
+        for surface in lastSurfaces {
+            var entry = perDisplay[surface.displayID] ?? (windows: 0, dock: false, bottom: false)
+            switch surface.kind {
+            case .window: entry.windows += 1
+            case .dock: entry.dock = true
+            case .screenBottom: entry.bottom = true
+            }
+            perDisplay[surface.displayID] = entry
+        }
+        guard !perDisplay.isEmpty else { return "(none)" }
+        return perDisplay.keys.sorted().map { id in
+            let entry = perDisplay[id]!
+            return "display \(id): windows=\(entry.windows) dock=\(entry.dock) bottom=\(entry.bottom)"
+        }.joined(separator: "; ")
     }
 
     func surfaceRemoved(_ surface: Surface) {

@@ -100,5 +100,15 @@ final class OverlayWindow: NSWindow {
         self.scene = SnowSceneFactory.make(size: contentRect.size)
         self.skView = SKView(frame: contentRect)
         super.init(contentRect: contentRect, styleMask: style, backing: backingStoreType, defer: flag)
+
+        // This stand-in window is never presented via the real init above,
+        // but AppKit can still briefly order it on screen during the
+        // Spaces/full-screen transition that creates it. Keep it as
+        // harmless as the comment above promises — transparent rather than
+        // whatever NSWindow's compositing default is on this OS version —
+        // not just non-crashing.
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
     }
 }

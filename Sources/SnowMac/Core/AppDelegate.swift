@@ -23,7 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.windowTracker = windowTracker
         windowTracker.start()
 
-        self.statusBarController = StatusBarController(settings: settings, overlayManager: overlayManager)
+        self.statusBarController = StatusBarController(settings: settings, overlayManager: overlayManager, windowTracker: windowTracker)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -24,6 +24,18 @@ final class WindowTracker {
     var onSurfacesUpdated: (([Surface]) -> Void)?
     var onSurfaceRemoved: ((Surface) -> Void)?
 
+    /// True when Screen Recording access appears to be restricted (seen on
+    /// Tahoe without the permission granted): CGWindowListCopyWindowInfo
+    /// comes back nil/empty for several consecutive polls while real,
+    /// regular-activation-policy apps are actually running, AND
+    /// CGPreflightScreenCaptureAccess() itself reports no access. Computed
+    /// at the bottom of `poll(now:generation:)`. Only ever mutated inside
+    /// that method's `DispatchQueue.main.async` block (same guarantee as
+    /// `onSurfacesUpdated`/`onSurfaceRemoved` above), so it's safe to read
+    /// from the main thread — e.g. StatusBarController's menu — without a
+    /// lock.
+    private(set) var windowInfoRestricted = false
+
     private let settings: SettingsStore
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
@@ -73,6 +85,15 @@ final class WindowTracker {
     /// lands at 10 Hz — the previous fixed poll rate — which is what keeps
     /// idle cost unchanged from before this change.
     private var tickCounter = 0
+
+    /// Consecutive polls (on `queue`) whose CGWindowListCopyWindowInfo
+    /// result was nil or empty. Feeds `windowInfoRestricted` below — a
+    /// single empty poll is also what a perfectly normal, momentarily
+    /// window-less desktop looks like, so only a run of them (combined with
+    /// CGPreflightScreenCaptureAccess() and real apps running) counts as
+    /// "restricted." Only ever touched on `queue`, same as `tickCounter`.
+    private var emptyWindowListStreak = 0
+    private static let emptyWindowListRestrictedThreshold = 5
 
     /// Bumped by `stop()`; a poll's main-thread delivery block compares its
     /// captured generation against this CURRENT value before invoking any
@@ -173,9 +194,15 @@ final class WindowTracker {
 
     private func poll(now: TimeInterval, generation: Int) {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let infoList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return
-        }
+        // Tahoe can gate this to nil/empty without Screen Recording access
+        // (see windowInfoRestricted below) instead of only ever returning a
+        // populated array. Previously a nil result here `return`ed before
+        // ever building screenBottom surfaces — which read NSScreen data,
+        // not CGWindowList — so a gated window list silently killed
+        // baseline bottom-edge snow everywhere, not just the window/Dock
+        // surfaces that actually depend on this query. Fall back to an
+        // empty list instead so screenBottom always still gets emitted.
+        let infoList = (CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]) ?? []
 
         var surfaces: [Surface] = []
 
@@ -287,12 +314,29 @@ final class WindowTracker {
             return true
         }
 
+        // See `emptyWindowListStreak`'s doc comment and `windowInfoRestricted`
+        // above. CGPreflightScreenCaptureAccess is a plain CoreGraphics C
+        // call (not an AppKit main-thread-only API), so it's fine to read
+        // here on `queue`; the NSWorkspace check below still has to wait for
+        // the main-thread hop.
+        emptyWindowListStreak = infoList.isEmpty ? emptyWindowListStreak + 1 : 0
+        let streakIndicatesRestricted = emptyWindowListStreak >= Self.emptyWindowListRestrictedThreshold
+        let preflightDenied = !CGPreflightScreenCaptureAccess()
+
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == generation else { return }
             for surface in trulyRemoved {
                 self.onSurfaceRemoved?(surface)
             }
             self.onSurfacesUpdated?(surfaces)
+
+            // Only escalate to "restricted" while regular (foreground-
+            // capable) apps are actually running — an idle desktop with
+            // nothing but background/agent processes legitimately has an
+            // empty window list even with full Screen Recording access, and
+            // shouldn't flip this on.
+            let hasRegularApps = NSWorkspace.shared.runningApplications.contains { $0.activationPolicy == .regular }
+            self.windowInfoRestricted = preflightDenied && streakIndicatesRestricted && hasRegularApps
         }
     }
 
@@ -492,7 +536,10 @@ final class WindowTracker {
             let y = boundsDict["Y"] ?? 0
             let width = boundsDict["Width"] ?? 0
             let height = boundsDict["Height"] ?? 0
-            guard width > 0, height > 0 else { continue }
+            // A sliver-width report (auto-hide transition, misc. Dock
+            // helper window) shouldn't become a visible snow ledge — reuse
+            // the same floor windowSurfaces() already applies to windows.
+            guard width >= minWindowWidth, height > 0 else { continue }
 
             guard let screen = screenContaining(cgTopLeftPoint: CGPoint(x: x, y: y)) else { continue }
             let displayID = screen.displayID

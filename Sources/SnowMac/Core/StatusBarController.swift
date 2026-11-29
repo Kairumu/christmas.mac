@@ -5,6 +5,7 @@ import ServiceManagement
 final class StatusBarController: NSObject, NSMenuDelegate {
     private let settings: SettingsStore
     private let overlayManager: OverlayManager
+    private weak var windowTracker: WindowTracker?
     private let statusItem: NSStatusItem
     private let wallpaperManager = WallpaperManager.shared
 
@@ -12,10 +13,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var countdownItem: NSMenuItem!
     private var launchAtLoginItem: NSMenuItem!
     private var displayMenu: NSMenu!
+    private var permissionItem: NSMenuItem!
+    private var diagnosticsItem: NSMenuItem!
 
-    init(settings: SettingsStore, overlayManager: OverlayManager) {
+    init(settings: SettingsStore, overlayManager: OverlayManager, windowTracker: WindowTracker) {
         self.settings = settings
         self.overlayManager = overlayManager
+        self.windowTracker = windowTracker
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
 
@@ -36,6 +40,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         updateCountdown()
         launchAtLoginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+        // Only shown once WindowTracker's heuristic actually flags Screen
+        // Recording access as restricted — see WindowTracker.windowInfoRestricted.
+        permissionItem.isHidden = !(windowTracker?.windowInfoRestricted ?? false)
     }
 
     /// Rebuilt on every open (not cached) so hotplugged displays appear
@@ -153,6 +160,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         snowOnDockItem.state = settings.snowOnDock ? .on : .off
         menu.addItem(snowOnDockItem)
 
+        // Hidden by default; menuWillOpen reveals this only while
+        // WindowTracker.windowInfoRestricted is true.
+        permissionItem = NSMenuItem(title: "권한 설정 (창 위 적설)", action: #selector(openScreenRecordingPermission), keyEquivalent: "")
+        permissionItem.target = self
+        permissionItem.isHidden = true
+        menu.addItem(permissionItem)
+
         menu.addItem(.separator())
 
         let clearItem = NSMenuItem(title: "눈 모두 치우기", action: #selector(clearAllSnow), keyEquivalent: "")
@@ -169,6 +183,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         launchAtLoginItem.target = self
         launchAtLoginItem.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
         menu.addItem(launchAtLoginItem)
+
+        menu.addItem(.separator())
+
+        diagnosticsItem = NSMenuItem(title: "진단 정보 복사", action: #selector(copyDiagnostics), keyEquivalent: "")
+        diagnosticsItem.target = self
+        menu.addItem(diagnosticsItem)
 
         menu.addItem(.separator())
 
@@ -209,6 +229,66 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func restoreOriginalWallpaper() {
         wallpaperManager.restoreOriginalWallpapers()
+    }
+
+    @objc private func openScreenRecordingPermission() {
+        let alert = NSAlert()
+        alert.messageText = "화면 기록 권한"
+        alert.informativeText = "창 위에 눈이 쌓이려면 화면 기록 권한이 필요합니다. 권한이 없으면 눈은 화면 바닥에만 쌓입니다. 잠시 후 열리는 시스템 설정에서 SnowMac을 허용해주세요."
+        alert.alertStyle = .informational
+        alert.runModal()
+
+        // Only prompts the system permission dialog if the user hasn't
+        // already decided; if they previously denied it, this is a no-op
+        // and System Settings (opened below) is the only way back in.
+        CGRequestScreenCaptureAccess()
+
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func copyDiagnostics() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(buildDiagnosticsString(), forType: .string)
+
+        diagnosticsItem.title = "진단 정보 복사됨 ✓"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.diagnosticsItem.title = "진단 정보 복사"
+        }
+    }
+
+    /// App version, OS version, arch, screen layout, per-display enabled
+    /// state, per-scene surface counts, and the Screen Recording
+    /// restriction heuristic — everything needed to diagnose a remote
+    /// "안 돼요" report from one pasted block.
+    private func buildDiagnosticsString() -> String {
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let arch: String = {
+            #if arch(arm64)
+            return "arm64"
+            #elseif arch(x86_64)
+            return "x86_64"
+            #else
+            return "unknown"
+            #endif
+        }()
+        let screens = NSScreen.screens.map { "\(Int($0.frame.width))x\(Int($0.frame.height))" }.joined(separator: ", ")
+        let displayStates = NSScreen.screens.compactMap { screen -> String? in
+            guard let id = displayID(for: screen) else { return nil }
+            return "\(id)=\(settings.isDisplayEnabled(id) ? "on" : "off")"
+        }.joined(separator: ", ")
+
+        return """
+        SnowMac \(appVersion) (\(arch))
+        macOS \(ProcessInfo.processInfo.operatingSystemVersionString)
+        screens: \(screens.isEmpty ? "(none)" : screens)
+        displays enabled: \(displayStates.isEmpty ? "(none)" : displayStates)
+        intensity: \(settings.intensity.rawValue)
+        windowInfoRestricted: \(windowTracker?.windowInfoRestricted ?? false)
+        surfaces: \(overlayManager.surfaceDiagnosticsSummary())
+        """
     }
 
     @objc private func toggleDisplayEnabled(_ sender: NSMenuItem) {
