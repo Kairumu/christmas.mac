@@ -75,6 +75,17 @@ final class SnowScene: SKScene, SnowSceneAPI {
     /// rather than churning per flake.
     private var flakePool: [SKSpriteNode] = []
 
+    /// How often `trimFlakePool()` runs — a low-frequency periodic check
+    /// rather than a per-release trim, since `releaseFlakeNode` is on the
+    /// hottest path in the scene (up to ~2000/s during a blizzard).
+    private static let poolTrimInterval: TimeInterval = 5.0
+    /// Slack above the current effective cap before a pooled (hidden,
+    /// already-landed) node is actually dropped — avoids thrashing
+    /// allocate/deallocate right at the boundary when live count hovers
+    /// near the cap.
+    private static let poolTrimSlack: Int = 100
+    private var poolTrimElapsed: TimeInterval = 0
+
     private func dequeueFlakeNode() -> SKSpriteNode {
         if let pooled = flakePool.popLast() {
             return pooled
@@ -87,6 +98,29 @@ final class SnowScene: SKScene, SnowSceneAPI {
     private func releaseFlakeNode(_ node: SKSpriteNode) {
         node.isHidden = true
         flakePool.append(node)
+    }
+
+    /// Bounds the free-list's peak-allocation problem: a blizzard (or any
+    /// heavier intensity previously in effect) can push `flakePool` up to
+    /// that moment's cap — as high as `blizzardFlakeCap` (2000) — and
+    /// without this, every one of those hidden SKSpriteNodes is retained
+    /// for the rest of the process's lifetime even once the cap drops back
+    /// down (e.g. storm ends, or the user picks a lighter intensity). Runs
+    /// every `poolTrimInterval` seconds rather than on every release so the
+    /// hot spawn/release path stays untouched; actually removes the excess
+    /// nodes from the scene graph (not just the array) so SpriteKit frees
+    /// them instead of merely forgetting about them.
+    private func trimFlakePool(dt: TimeInterval) {
+        poolTrimElapsed += dt
+        guard poolTrimElapsed >= Self.poolTrimInterval else { return }
+        poolTrimElapsed = 0
+        let budget = maxFlakes + Self.poolTrimSlack
+        let allowedPooled = max(0, budget - flakes.count)
+        guard flakePool.count > allowedPooled else { return }
+        let excess = flakePool.count - allowedPooled
+        for _ in 0..<excess {
+            flakePool.removeLast().removeFromParent()
+        }
     }
 
     // MARK: - Wind gusts
@@ -195,6 +229,7 @@ final class SnowScene: SKScene, SnowSceneAPI {
         }
         spawnFlakes(dt: dt)
         advanceFlakes(dt: dt)
+        trimFlakePool(dt: dt)
         accumulator.tick(deltaTime: dt)
 
         if let sweeper {
@@ -209,6 +244,7 @@ final class SnowScene: SKScene, SnowSceneAPI {
                !accumulator.states.contains(where: { $0 === sweeper.surfaceState }) {
                 sweeper.cancel()
                 self.sweeper = nil
+                SweeperCharacter.releaseTextureCache()
                 sweeperInFlight = false
                 if let next = accumulator.mostLadenSurface(),
                    next.heights.reduce(0, +) >= 20 {
@@ -822,6 +858,7 @@ final class SnowScene: SKScene, SnowSceneAPI {
         ) { [weak self] in
             self?.sweeperInFlight = false
             self?.sweeper = nil
+            SweeperCharacter.releaseTextureCache()
         }
         if sweeper == nil {
             // Texture load failed (already SNOWMAC_DEBUG-logged inside
@@ -850,6 +887,8 @@ final class SnowScene: SKScene, SnowSceneAPI {
             guard !sweeper.isAirborne, !sweeper.isRaging else { return }
             sweeper.cancel()
             self.sweeper = nil
+            // Not released here: she's about to be resummoned (build mode)
+            // in this same call, a few lines below.
             sweeperInFlight = false
         }
         guard !sweeperInFlight else { return }
@@ -869,6 +908,7 @@ final class SnowScene: SKScene, SnowSceneAPI {
         ) { [weak self] in
             self?.sweeperInFlight = false
             self?.sweeper = nil
+            SweeperCharacter.releaseTextureCache()
         }
         if sweeper == nil {
             sweeperInFlight = false
@@ -883,6 +923,7 @@ final class SnowScene: SKScene, SnowSceneAPI {
         // has been wiped out from under her.
         sweeper?.cancel()
         sweeper = nil
+        SweeperCharacter.releaseTextureCache()
         sweeperInFlight = false
         // In-flight rage splats are owned by this scene, not by `sweeper`
         // (see activeRageSplats' doc) — remove them directly so a reset

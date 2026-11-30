@@ -181,9 +181,20 @@ final class SweeperCharacter {
 
     // MARK: - Texture loading
 
-    /// Loaded once and cached for the process's lifetime; frames never
-    /// change at runtime.
+    /// Loaded on first summon and cached while at least one instance is
+    /// active; frames never change at runtime so a later summon is a free
+    /// dictionary hit as long as the cache survives. Released by
+    /// `releaseTextureCache()` once she's gone — 35 decompressed RGBA
+    /// frames (~8-10MB) have no reason to sit in memory between summons.
     private static var textureCache: [String: SKTexture] = [:]
+
+    /// Drops every cached frame texture. Call once no SweeperCharacter
+    /// instance is active (scene sets `sweeper = nil`) — the next summon
+    /// simply reloads from the 35 small PNGs on disk, which is cheap.
+    /// Safe to call when the cache is already empty.
+    static func releaseTextureCache() {
+        textureCache.removeAll()
+    }
 
     /// Name SwiftPM generates for this target's resource bundle
     /// (`<package>_<target>.bundle`, both "SnowMac" here) — needed for the

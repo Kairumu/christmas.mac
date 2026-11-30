@@ -22,7 +22,17 @@ final class WallpaperManager {
         // reads as visibly soft, and re-applying after plugging in a
         // bigger display used to return the stale small cached PNG.
         for screen in NSScreen.screens {
-            guard let url = cachedWallpaperURL(index: wallpaperIndex, pixelSize: pixelSize(for: screen)) else { continue }
+            // Rendering (when not already cached on disk) allocates a
+            // full-Retina-pixel-size CGContext/bitmap (~30MB RGBA on a
+            // Retina display) plus AppKit/ImageIO temporaries along the
+            // way (NSBitmapImageRep, PNG encoding) — wrap each screen's
+            // generation in its own pool so those are reclaimed before
+            // moving to the next screen instead of all surviving until
+            // this function returns.
+            let url: URL? = autoreleasepool {
+                cachedWallpaperURL(index: wallpaperIndex, pixelSize: pixelSize(for: screen))
+            }
+            guard let url else { continue }
             try? NSWorkspace.shared.setDesktopImageURL(url, for: screen, options: [:])
         }
     }
